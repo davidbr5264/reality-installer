@@ -219,6 +219,12 @@ check_core_update() {
   tag=$(curl -fsS --max-time 10 https://api.github.com/repos/XTLS/Xray-core/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)
   if [[ "$tag" =~ ^v?[0-9]+(\.[0-9]+)+$ ]]; then echo "${tag#v}" > "$stamp"; else touch "$stamp" 2>/dev/null || true; fi
 }
+# True if the installed Xray-core is at least version $1.
+xray_at_least() {
+  local have
+  have=$(xray_version | awk '{print $2}')
+  [[ -n "$have" && "$(printf '%s\n%s\n' "$1" "$have" | sort -V | sed -n 1p)" == "$1" ]]
+}
 # Prints the newer release version and succeeds only if one is known.
 core_update_available() {
   local latest installed
@@ -543,6 +549,24 @@ write_config() {
     }' > "$tmp"; then
     rm -f "$tmp"
     die "jq failed to generate config.json."
+  fi
+
+  # Xray 26.12.22 merged "blackhole" into freedom's new "firewall" rules. Older cores
+  # silently IGNORE "firewall" (a block outbound would leak), so switch by version.
+  # The private ranges move to the direct outbound, where they are checked after DNS
+  # resolution, so routing no longer needs to resolve every domain (IPIfNonMatch).
+  if xray_at_least 26.12.22; then
+    local new
+    if ! new=$(jq '
+      def deny($extra): { action: "block", delay: 0, logLevel: "none" } + $extra;
+      .routing.rules[1].ip as $private
+      | .outbounds[0].settings = { firewall: [deny({ ip: $private })] }
+      | .outbounds[1] = { protocol: "freedom", tag: "block", settings: { firewall: [deny({})] } }
+      | .routing = { domainStrategy: "AsIs", rules: [.routing.rules[0]] }
+    ' "$tmp") || ! printf '%s\n' "$new" > "$tmp"; then
+      rm -f "$tmp"
+      die "jq failed to convert config.json to the firewall format."
+    fi
   fi
 
   ensure_xray_log_permissions
@@ -932,13 +956,29 @@ cmd_update_core() {
   step "update-core" "Updating Xray-core (manual)"
   local before after
   before=$(xray_version)
-  install_xray_core || die "Could not reach the Xray-core installer after 3 attempts (network issue?)."
+  if ! install_xray_core; then
+    # The installer also fails if the new core won't start on the old config.
+    [[ "$(xray_version)" != "$before" ]] || die "Could not update Xray-core after 3 attempts (network issue?)."
+    warn "Xray-core was replaced, but the installer reported an error. Re-checking the config..."
+  fi
   after=$(xray_version)
   record_xray_binary_checksum force
-  if [[ "$before" == "$after" ]]; then
+  # Migrate the config to the new core's format, unless it was edited by hand.
+  if [[ -n "$UUID" && -n "$PRIVATE_KEY" ]]; then
+    if (cd "$XRAY_CONFIG_DIR" && sha256sum -c .config.sha256 >/dev/null 2>&1); then
+      write_config
+    else
+      warn "config.json has local edits (or no checksum); leaving it as is. 'reality install' regenerates it."
+    fi
+  fi
+  if [[ "$before" == "$after" && "$CONFIG_CHANGED" -eq 0 ]]; then
     ok "Xray-core already current (${after}) -- no restart needed."
+    return 0
+  fi
+  ok "Xray-core: ${before:-none} -> ${after:-none}"
+  if (( CONFIG_CHANGED )); then
+    apply_restart || exit 1
   else
-    ok "Xray-core updated: ${before:-none} -> ${after:-none}"
     service_action restart --enable
   fi
 }
@@ -1396,7 +1436,8 @@ cmd_change_port() {
     exit 1
   fi
 
-  if command -v ufw >/dev/null 2>&1; then
+  # Never drop the rule if SSH has since moved onto the old port.
+  if command -v ufw >/dev/null 2>&1 && [[ ",$(detect_ssh_ports)," != *",${old},"* ]]; then
     ufw --force delete allow "${old}"/tcp >/dev/null 2>&1 || true
     ufw reload >/dev/null 2>&1 || true
   fi
@@ -1764,10 +1805,24 @@ echo "  Run 'reality' for the management menu."
 EOF
 
   if pkg_installed unattended-upgrades; then
-    atomic_write /etc/apt/apt.conf.d/51-xray-security-only 644 <<'EOF'
-Unattended-Upgrade::Allowed-Origins {
+    # APT merges lists across files: without #clear this would ADD to the distro's
+    # defaults rather than restrict them. Debian and Ubuntu match origins differently.
+    local origins
+    if grep -q '^ID=ubuntu' /etc/os-release; then
+      origins='Unattended-Upgrade::Allowed-Origins {
     "${distro_id}:${distro_codename}-security";
-};
+    "${distro_id}ESMApps:${distro_codename}-apps-security";
+    "${distro_id}ESM:${distro_codename}-infra-security";
+};'
+    else
+      origins='Unattended-Upgrade::Origins-Pattern {
+    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+};'
+    fi
+    atomic_write /etc/apt/apt.conf.d/51-xray-security-only 644 <<EOF
+#clear Unattended-Upgrade::Allowed-Origins;
+#clear Unattended-Upgrade::Origins-Pattern;
+${origins}
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 EOF
     ok "Configured unattended-upgrades for security-only updates."
